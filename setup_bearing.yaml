@@ -1,0 +1,66 @@
+---
+- name: Configure Air-Gapped Load Worker VMs
+  hosts: load_workers
+  become: true
+  vars_prompt:
+    - name: ansible_password
+      prompt: "Enter SSH password for load_workers"
+      private: true
+    - name: ansible_become_password
+      prompt: "Enter sudo/become password (leave blank if passwordless sudo)"
+      private: true
+
+  tasks:
+    - name: Ensure CD-ROM mount directory exists
+      ansible.builtin.file:
+        path: /media/cdrom
+        state: directory
+
+    - name: Mount Debian DVD ISO CD-ROM
+      ansible.builtin.mount:
+        path: /media/cdrom
+        src: /dev/sr0
+        fstype: iso9660
+        opts: ro
+        state: mounted
+
+    - name: Add DVD ISO to APT sources
+      ansible.builtin.command: apt-cdrom -d /media/cdrom -m add
+      register: apt_cdrom_out
+      changed_when: "'Writing new source list' in apt_cdrom_out.stdout"
+
+    - name: Update apt cache from DVD repo
+      ansible.builtin.apt:
+        update_cache: true
+
+    - name: Ensure Python 3, pip, and venv are installed from DVD
+      ansible.builtin.apt:
+        name:
+          - python3
+          - python3-pip
+          - python3-venv
+        state: present
+
+    - name: Create directory for wheels and test script
+      ansible.builtin.file:
+        path: /opt/loadtest
+        state: directory
+        mode: '0755'
+
+    - name: Upload python wheel packages
+      ansible.builtin.copy:
+        src: ./wheels/
+        dest: /opt/loadtest/wheels/
+        mode: '0755'
+
+    - name: Upload locustfile test script
+      ansible.builtin.copy:
+        src: ./locustfile.py
+        dest: /opt/loadtest/locustfile.py
+        mode: '0644'
+
+    - name: Install Locust offline from wheel directory
+      ansible.builtin.pip:
+        name: locust
+        extra_args: "--no-index --find-links=/opt/loadtest/wheels"
+        executable: pip3

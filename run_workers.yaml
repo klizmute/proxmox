@@ -1,0 +1,80 @@
+---
+- name: Prepare test scripts and start Locust Master and Workers
+  hosts: load_workers
+  become: true
+  vars:
+    test_dir: "/opt/loadtest"
+    venv_dir: "/opt/loadtest/venv"
+    master_ip: "192.168.1.101"
+    har_url: ""
+    har_file: "/opt/loadtest/recording.har"
+    generated_locustfile: "/opt/loadtest/locustfile.py"
+    har2locust_extra_args: ""
+    target_url: "http://192.168.1.66:8000/"
+    worker_processes: 56
+    users: 100000
+    spawn_rate: 10
+    run_time: "5m"
+    headless_mode: false
+    autostart_mode: false
+    expect_workers: 0
+
+  tasks:
+    - name: Stop any existing Locust processes
+      ansible.builtin.command: pkill -f "{{ venv_dir }}/bin/locust"
+      register: pkill_result
+      failed_when: pkill_result.rc not in [0, 1]
+      changed_when: pkill_result.rc == 0
+
+    - name: Upload fallback locustfile test script
+      ansible.builtin.copy:
+        src: ./locustfile.py
+        dest: "{{ generated_locustfile }}"
+        mode: "0644"
+      when: har_url | length == 0
+
+    - name: Download HAR file from inventory URL on all nodes
+      ansible.builtin.get_url:
+        url: "{{ har_url }}"
+        dest: "{{ har_file }}"
+        force: true
+        mode: "0644"
+      when: har_url | length > 0
+
+    - name: Convert HAR file into Locust Python script on all nodes
+      ansible.builtin.shell: |
+        set -euo pipefail
+        {{ venv_dir }}/bin/har2locust {{ har2locust_extra_args }} "{{ har_file }}" > "{{ generated_locustfile }}"
+      args:
+        executable: /bin/bash
+      when: har_url | length > 0
+
+    - name: Start Locust Master Process
+      ansible.builtin.shell: |
+        set -euo pipefail
+        nohup {{ venv_dir }}/bin/locust \
+          -f {{ generated_locustfile }} \
+          --master \
+          --master-bind-host=0.0.0.0 \
+          --host={{ target_url }} \
+          {% if expect_workers | int > 0 %}--expect-workers={{ expect_workers }}{% endif %} \
+          {% if headless_mode | bool %}--headless -u {{ users }} -r {{ spawn_rate }} -t {{ run_time }}{% elif autostart_mode | bool %}--autostart -u {{ users }} -r {{ spawn_rate }} -t {{ run_time }}{% endif %} \
+          > {{ test_dir }}/master.log 2>&1 &
+      args:
+        executable: /bin/bash
+      when: is_master | default(false) | bool
+      async: 10
+      poll: 0
+
+    - name: Start Locust Worker Processes
+      ansible.builtin.shell: |
+        set -euo pipefail
+        nohup {{ venv_dir }}/bin/locust \
+          -f {{ generated_locustfile }} \
+          --worker \
+          --master-host={{ master_ip }} \
+          --processes={{ local_workers | default(52) }} > /dev/null 2>&1 &
+      args:
+        executable: /bin/bash
+      async: 10
+      poll: 0

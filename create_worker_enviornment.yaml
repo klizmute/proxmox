@@ -1,0 +1,47 @@
+---
+- name: Setup Python environment and install Locust on Load Workers
+  hosts: load_workers
+  become: true
+  vars:
+    test_dir: "/opt/loadtest"
+    venv_dir: "/opt/loadtest/venv"
+
+  tasks:
+    - name: Create load test working directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ test_dir }}"
+        - "{{ test_dir }}/wheels"
+
+    - name: Ensure Python3 is installed
+      ansible.builtin.apt:
+        name: python3
+        state: present
+        update_cache: false
+
+    - name: Create Python virtual environment without pip
+      ansible.builtin.command:
+        cmd: "python3 -m venv --without-pip {{ venv_dir }}"
+        creates: "{{ venv_dir }}/bin/activate"
+
+    - name: Upload offline Python wheel packages
+      ansible.builtin.copy:
+        src: ./wheels/
+        dest: "{{ test_dir }}/wheels/"
+        mode: "0644"
+
+    - name: Bootstrap pip and install Locust and har2locust from offline wheels
+      ansible.builtin.shell: |
+        set -euo pipefail
+        PIP_WHL=$(ls -1 {{ test_dir }}/wheels/pip-*.whl | head -n 1)
+        {{ venv_dir }}/bin/python "$PIP_WHL/pip" install \
+          --no-index \
+          --find-links={{ test_dir }}/wheels \
+          pip setuptools wheel locust har2locust
+      args:
+        executable: /bin/bash
+      register: pip_result
+      changed_when: "'Successfully installed' in pip_result.stdout"

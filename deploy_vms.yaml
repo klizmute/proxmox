@@ -1,0 +1,96 @@
+---
+- name: Dynamically Deploy Load Worker VMs from Templates per Node
+  hosts: proxmox_nodes
+  gather_facts: false
+  vars:
+    vm_sockets: 2
+    vm_cores: 28
+    vm_memory: 114688
+    netmask_cidr: 24
+    gateway: "192.168.1.1"
+    storage: "local-lvm"
+    validate_certs: false
+
+  tasks:
+    - name: Look up template VMID by template_name if template_vmid is not set
+      community.general.proxmox_vm_info:
+        api_host: "{{ api_host }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        validate_certs: "{{ validate_certs }}"
+        node: "{{ inventory_hostname }}"
+        name: "{{ template_name }}"
+        type: qemu
+      delegate_to: localhost
+      register: vm_lookup
+      when: template_vmid is not defined
+
+    - name: Set resolved template ID fact
+      ansible.builtin.set_fact:
+        resolved_template_id: >-
+          {{
+            template_vmid
+            | default((vm_lookup.proxmox_vms | default([]) | first).vmid | default(''))
+          }}
+
+    - name: Fail if no matching template ID was found for node
+      ansible.builtin.fail:
+        msg: "Could not resolve template ID for node {{ inventory_hostname }} (template_vmid={{ template_vmid | default('none') }}, template_name={{ template_name | default('none') }})"
+      when: resolved_template_id | string | length == 0
+
+    - name: Clone template on target node asynchronously
+      community.general.proxmox_kvm:
+        api_host: "{{ api_host }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        validate_certs: "{{ validate_certs }}"
+        node: "{{ inventory_hostname }}"
+        vmid: "{{ resolved_template_id }}"
+        newid: "{{ vm_id }}"
+        name: "{{ vm_name | default('load-worker-' ~ inventory_hostname) }}"
+        clone: "{{ resolved_template_id }}"
+        full: true
+        storage: "{{ storage }}"
+        timeout: 300
+      delegate_to: localhost
+      async: 600
+      poll: 0
+      register: clone_jobs
+
+    - name: Wait for all VM clone jobs to complete
+      ansible.builtin.async_status:
+        jid: "{{ hostvars[item].clone_jobs.ansible_job_id }}"
+      delegate_to: localhost
+      loop: "{{ ansible_play_batch }}"
+      register: clone_results
+      until: clone_results.finished
+      retries: 60
+      delay: 10
+
+    - name: Apply CPU, memory, and Cloud-Init IP settings to cloned VM
+      community.general.proxmox_kvm:
+        api_host: "{{ api_host }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        validate_certs: "{{ validate_certs }}"
+        node: "{{ inventory_hostname }}"
+        vmid: "{{ vm_id }}"
+        sockets: "{{ vm_sockets }}"
+        cores: "{{ vm_cores }}"
+        memory: "{{ vm_memory }}"
+        ipconfig:
+          ipconfig0: "ip={{ vm_ip }}/{{ netmask_cidr }},gw={{ gateway }}"
+        state: present
+        update: true
+      delegate_to: localhost
+
+    - name: Start cloned worker VM
+      community.general.proxmox_kvm:
+        api_host: "{{ api_host }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        validate_certs: "{{ validate_certs }}"
+        node: "{{ inventory_hostname }}"
+        vmid: "{{ vm_id }}"
+        state: started
+      delegate_to: localhost

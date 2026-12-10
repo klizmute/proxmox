@@ -1,0 +1,71 @@
+---
+- name: Stop and Destroy Load Worker VMs Across Proxmox Nodes
+  hosts: proxmox_nodes
+  gather_facts: false
+  vars:
+    api_host: "192.168.1.2"
+    api_token_id: "root@pam!main"
+    api_token_secret: "a1529930-1de0-4ee5-8559-269101b34182"
+    validate_certs: false
+    confirm_destroy: false
+
+  tasks:
+    - name: Guard against accidental destruction unless confirm_destroy=true
+      ansible.builtin.fail:
+        msg: >
+          Refusing to destroy VM {{ vm_id }} ({{ vm_name | default('unnamed') }}) on {{ inventory_hostname }}.
+          Re-run with -e confirm_destroy=true to proceed.
+      when: not (confirm_destroy | bool)
+
+    - name: Stop running worker VMs asynchronously across all nodes
+      community.general.proxmox_kvm:
+        api_host: "{{ api_host }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        validate_certs: "{{ validate_certs }}"
+        node: "{{ inventory_hostname }}"
+        vmid: "{{ vm_id }}"
+        state: stopped
+        force: true
+        timeout: 120
+      delegate_to: localhost
+      async: 300
+      poll: 0
+      register: stop_jobs
+      
+    - name: Wait for all VM stop jobs to complete
+      ansible.builtin.async_status:
+        jid: "{{ hostvars[item].stop_jobs.ansible_job_id }}"
+      delegate_to: localhost
+      loop: "{{ ansible_play_batch }}"
+      register: stop_result
+      until: stop_result.finished
+      retries: 30
+      delay: 5
+      failed_when: false
+
+    - name: Destroy worker VMs asynchronously across all nodes
+      community.general.proxmox_kvm:
+        api_host: "{{ api_host }}"
+        api_token_id: "{{ api_token_id }}"
+        api_token_secret: "{{ api_token_secret }}"
+        validate_certs: "{{ validate_certs }}"
+        node: "{{ inventory_hostname }}"
+        vmid: "{{ vm_id }}"
+        state: absent
+        force: true
+        timeout: 300
+      delegate_to: localhost
+      async: 600
+      poll: 0
+      register: destroy_jobs
+
+    - name: Wait for all VM destroy jobs to complete
+      ansible.builtin.async_status:
+        jid: "{{ hostvars[item].destroy_jobs.ansible_job_id }}"
+      delegate_to: localhost
+      loop: "{{ ansible_play_batch }}"
+      register: destroy_result
+      until: destroy_result.finished
+      retries: 3
+      delay: 0
